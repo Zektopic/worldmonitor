@@ -394,6 +394,7 @@ describe('baseline entry validation', () => {
     assert.deepEqual(Object.keys(BASELINE_ADVISORIES_BY_LOCKFILE).sort(), [
       'blog-site/package-lock.json',
       'consumer-prices-core/package-lock.json',
+      'docker/redis-rest/package-lock.json',
       'docker/runtime-package-lock.json',
       'package-lock.json',
       'pro-test/package-lock.json',
@@ -476,36 +477,28 @@ describe('security audit baseline', () => {
     const cpcLock = readRepoJson('consumer-prices-core/package-lock.json');
 
     for (const [label, entry] of [
-      ['root @istanbuljs', rootLock.packages['node_modules/@istanbuljs/load-nyc-config/node_modules/js-yaml']],
       ['blog-site gray-matter', blogLock.packages['node_modules/gray-matter/node_modules/js-yaml']],
     ]) {
       assert.ok(entry, `${label} js-yaml must be present`);
       assert.ok(atLeast(entry.version, '3.15.1'), `${label} js-yaml ${entry.version} is below the patched 3.15.1`);
     }
 
-    // Astro 7.4+ replaced js-yaml@^4.3.0 with yaml@^2.9.1, so blog-site may omit top-level js-yaml@4.
-    const blogTopLevelJsYaml = blogLock.packages['node_modules/js-yaml'];
-    if (blogTopLevelJsYaml) {
-      assert.ok(
-        atLeast(blogTopLevelJsYaml.version, '4.3.1'),
-        `blog-site js-yaml ${blogTopLevelJsYaml.version} is below the patched 4.3.1`,
-      );
+    for (const [label, entry] of [
+      ['consumer-prices-core', cpcLock.packages['node_modules/js-yaml']],
+    ]) {
+      assert.ok(entry, `${label} js-yaml must be present`);
+      assert.ok(atLeast(entry.version, '4.3.1'), `${label} js-yaml ${entry.version} is below the patched 4.3.1`);
     }
 
-    const cpcJsYaml = cpcLock.packages['node_modules/js-yaml'];
-    assert.ok(cpcJsYaml, 'consumer-prices-core js-yaml must be present');
-    assert.ok(
-      atLeast(cpcJsYaml.version, '4.3.1'),
-      `consumer-prices-core js-yaml ${cpcJsYaml.version} is below the patched 4.3.1`,
-    );
-
-    for (const [pkgPath, entry] of Object.entries(blogLock.packages)) {
-      if (!pkgPath.endsWith('/js-yaml')) continue;
-      const minPatched = entry.version.startsWith('3.') ? '3.15.1' : '4.3.1';
-      assert.ok(
-        atLeast(entry.version, minPatched),
-        `blog-site ${pkgPath} ${entry.version} is below the patched ${minPatched}`,
-      );
+    // The root tree's 3.x copy (@istanbuljs/load-nyc-config) left with the
+    // react-native jest chain, so sweep every root copy instead of naming one.
+    for (const [tree, lock] of [['root', rootLock], ['blog-site', blogLock]]) {
+      for (const [path, entry] of Object.entries(lock.packages)) {
+        if (!path.endsWith('/node_modules/js-yaml') && path !== 'node_modules/js-yaml') continue;
+        const minimum = { 3: '3.15.1', 4: '4.3.1' }[entry.version.split('.')[0]];
+        assert.ok(minimum, `${tree} ${path} has an unreviewed js-yaml major: ${entry.version}`);
+        assert.ok(atLeast(entry.version, minimum), `${tree} ${path} ${entry.version} is below the patched ${minimum}`);
+      }
     }
 
     // The helper must reject the lexicographic trap it exists to avoid.

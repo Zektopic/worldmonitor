@@ -21,6 +21,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import { build, type Plugin } from 'esbuild';
 
@@ -49,6 +50,8 @@ interface HarnessState {
   onProductLoad: () => void;
   onAuthState: (state: { user: { id: string } | null }) => void;
   signInCalls: number;
+  /** How the app's Clerk load settles before the opener reads the session. */
+  initClerk: () => Promise<void>;
   pageShowListeners: Set<(event: { persisted: boolean }) => void>;
 }
 
@@ -58,6 +61,22 @@ declare global {
 }
 
 const HOSTED_CHECKOUT_URL = 'https://checkout.dodopayments.com/buy/sess_123';
+// The desktop opener looks up the signed-in account before a /pro launch, so
+// that IPC call lands a few ticks after the caller returns.
+async function settleOpens(): Promise<void> {
+  for (let i = 0; i < 200; i++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+// The account digest runs on the libuv threadpool, so a loaded runner can
+// take longer than any fixed number of event-loop ticks.
+async function waitForInvocations(count: number): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (globalThis.__desktopCheckoutHarness.invocations.length < count && Date.now() < deadline) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+const USER_1_ACCOUNT = createHash('sha256').update('wm-desktop-checkout:user_1').digest('hex').slice(0, 16);
 
 class MemoryStorage {
   private readonly store = new Map<string, string>();
@@ -113,7 +132,7 @@ function installDocument(): void {
 
 function resetHarness(
   desktop: boolean,
-  overrides: Partial<Pick<HarnessState, 'invokeRejects' | 'currentUser' | 'responseStatus' | 'responseBody'>> = {},
+  overrides: Partial<Pick<HarnessState, 'invokeRejects' | 'currentUser' | 'responseStatus' | 'responseBody' | 'initClerk'>> = {},
 ): void {
   globalThis.__desktopCheckoutHarness = {
     desktop,
@@ -131,6 +150,7 @@ function resetHarness(
     onProductLoad: () => {},
     onAuthState: () => {},
     signInCalls: 0,
+    initClerk: async () => {},
     pageShowListeners: new Set(),
     ...overrides,
   };
@@ -213,18 +233,29 @@ const stubSources: Record<string, string> = {
     export const openBillingPortal = async () => {};
     export const prereserveBillingPortalTab = () => null;
     export const requestProBusinessUpgrade = async () => { throw new Error('stub'); };
+    export const requestProAnnualSwitch = async () => { throw new Error('stub'); };
+    export const requestApiStarterSwitch = async () => { throw new Error('stub'); };
   `,
   './clerk': `
     export const getCurrentClerkUser = () => globalThis.__desktopCheckoutHarness.currentUser;
     export const getClerkToken = async () => 'tok_test';
     export const openSignIn = () => { globalThis.__desktopCheckoutHarness.signInCalls++; };
+    export const initClerk = () => globalThis.__desktopCheckoutHarness.initClerk();
+    export const isClerkAuthEnabled = () => true;
+    export const isClerkReady = () => true;
+    export const getClerkHydrationError = () => null;
   `,
   './analytics': `
+    export const trackCheckoutHandoff = () => {};
+    export const isAnalyticsHeldForAccountRestore = () => false;
     export const trackCheckoutStart = (_productId, _authed, surface, _attribution, context) => (
       context ?? { eventSurface: surface, origin: { kind: 'dashboard' } }
     );
+    export const trackCheckoutUnavailable = () => {};
+    export const trackCheckoutEntitlementTimeout = () => {};
   `,
   './auth-state': `
+    export const getAuthState = () => ({ user: globalThis.__desktopCheckoutHarness.currentUser, isPending: false });
     export const subscribeAuthState = (listener) => {
       const h = globalThis.__desktopCheckoutHarness;
       h.onAuthState = listener;
@@ -248,13 +279,18 @@ const stubSources: Record<string, string> = {
   './entitlements': `
     export const isEntitled = () => false;
     export const onEntitlementChange = () => () => {};
+    export const getEntitlementState = () => null;
+    export const getEntitlementVerificationStatus = () => 'pending';
   `,
   './checkout-banner-state': `
     export const CLASSIC_AUTO_DISMISS_MS = 5000;
     export const EXTENDED_UNLOCK_TIMEOUT_MS = 30000;
     export const ENTITLEMENT_POLL_MS = 1000;
     export const LATE_ACTIVATION_GRACE_MS = 300000;
+    export const CLERK_HYDRATION_RETRY_DELAYS_MS = [2000, 5000];
+    export const SIGN_IN_REQUIRED_SETTLE_MS = 2000;
     export const maskEmail = (email) => email ?? null;
+    export const setCheckoutActivationPending = () => {};
   `,
   './referral-capture': `
     export const loadActiveReferral = () => null;
@@ -459,8 +495,12 @@ describe('startCheckout on desktop (#5911)', () => {
     const checkout = await loadCheckoutModule();
 
     assert.equal(await checkout.startCheckout('pro_monthly'), false);
+    // The /pro fallback launch lands after the account digest; wait for it so
+    // it cannot leak into the next test's harness.
+    await waitForInvocations(2);
 
     const harness = globalThis.__desktopCheckoutHarness;
+    assert.equal(harness.invocations.length, 2);
     assert.deepEqual(harness.toasts, [], 'must not announce a handoff that did not happen');
     assert.equal(harness.errorToasts.length, 1, 'the failure must reach the user');
     // Still no WebView navigation — the failure path must not reintroduce it.
@@ -468,6 +508,7 @@ describe('startCheckout on desktop (#5911)', () => {
   });
 
   it('keeps the signed-out redirect out of the WebView', async () => {
+    await settleOpens();
     // The branch a desktop user takes before signing in. It routes through
     // runNoUserPath's injected navigate, which was left on
     // window.location.assign by the first cut of this fix.
@@ -475,6 +516,7 @@ describe('startCheckout on desktop (#5911)', () => {
     const checkout = await loadCheckoutModule();
 
     assert.equal(await checkout.startCheckout('pro_monthly'), false);
+    await waitForInvocations(1);
 
     const harness = globalThis.__desktopCheckoutHarness;
     assert.deepEqual(harness.assignedUrls, [], 'the app must not be replaced by /pro');
@@ -486,32 +528,76 @@ describe('startCheckout on desktop (#5911)', () => {
     ]);
   });
 
+  it('asks /pro to confirm the account when the app session failed to load', async () => {
+    await settleOpens();
+    resetHarness(true, { currentUser: null, initClerk: async () => { throw new Error('clerk down'); } });
+    const checkout = await loadCheckoutModule();
+
+    assert.equal(await checkout.startCheckout('pro_monthly'), false);
+    await waitForInvocations(1);
+
+    assert.deepEqual(globalThis.__desktopCheckoutHarness.invocations, [
+      {
+        command: 'open_url',
+        payload: { url: 'https://worldmonitor.app/pro?wm_checkout_handoff=desktop&wm_checkout_account=unknown' },
+      },
+    ]);
+  });
+
+  it('asks /pro to confirm the account when the app session is still loading', async () => {
+    await settleOpens();
+    resetHarness(true, { currentUser: null, initClerk: () => new Promise(() => {}) });
+    const checkout = await loadCheckoutModule();
+    mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      assert.equal(await checkout.startCheckout('pro_monthly'), false);
+      await settleOpens();
+      assert.deepEqual(globalThis.__desktopCheckoutHarness.invocations, [], 'waits for the session first');
+      mock.timers.tick(3_000);
+      await waitForInvocations(1);
+    } finally {
+      mock.timers.reset();
+    }
+
+    assert.deepEqual(globalThis.__desktopCheckoutHarness.invocations, [
+      {
+        command: 'open_url',
+        payload: { url: 'https://worldmonitor.app/pro?wm_checkout_handoff=desktop&wm_checkout_account=unknown' },
+      },
+    ]);
+  });
+
   it('keeps the checkout-error pricing fallback out of the WebView', async () => {
+    await settleOpens();
     // renderCheckoutErrorSurface's fallbackToPricingPage arm — the other
     // window.location.assign that survived the first cut.
     resetHarness(true, { responseStatus: 500, responseBody: '{"error":"boom"}' });
     const checkout = await loadCheckoutModule();
 
     assert.equal(await checkout.startCheckout('pro_monthly'), false);
+    await waitForInvocations(1);
 
     const harness = globalThis.__desktopCheckoutHarness;
     assert.deepEqual(harness.assignedUrls, []);
+    // #10342: a signed-in app names its account so /pro can catch a
+    // checkout on a different browser session.
     assert.deepEqual(harness.invocations, [
       {
         command: 'open_url',
-        payload: { url: 'https://worldmonitor.app/pro?wm_checkout_handoff=desktop' },
+        payload: { url: `https://worldmonitor.app/pro?wm_checkout_handoff=desktop&wm_checkout_account=${USER_1_ACCOUNT}` },
       },
     ]);
   });
 
   it('does not open a checkout WebView when the native browser launch fails', async () => {
+    await settleOpens();
     // Checkout must not open a WebView and then invite a duplicate retry.
     resetHarness(true, { invokeRejects: true });
     const checkout = await loadCheckoutModule();
 
     assert.equal(await checkout.startCheckout('pro_monthly'), false);
 
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await waitForInvocations(2);
     const harness = globalThis.__desktopCheckoutHarness;
     assert.equal(harness.invocations.length, 2, 'hosted checkout and default pricing fallback both attempted native launch');
     assert.deepEqual(harness.openedWindows, [], 'hosted checkout requires a native browser');

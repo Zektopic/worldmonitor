@@ -128,7 +128,7 @@ const WHY_MATTERS_CONCURRENCY = 5;
 // Pin to openrouter. Ollama isn't deployed in Railway, and pinning keeps the
 // brief's editorial voice on one model across environments instead of drifting
 // to a fallback provider.
-const BRIEF_LLM_ALLOWED_PROVIDERS = ['openrouter'];
+export const BRIEF_LLM_ALLOWED_PROVIDERS = ['openrouter'];
 
 // The brief names its own model rather than inheriting the llm-chain default
 // (still google/gemini-2.5-flash for every other consumer). The #4944 bakeoff
@@ -138,7 +138,15 @@ const BRIEF_LLM_ALLOWED_PROVIDERS = ['openrouter'];
 // #4944 U4 brief-voice cutover moves the brief to DeepSeek by editing this
 // constant. Any change here bumps all three model-fed cache generations below.
 const BRIEF_LLM_OPENROUTER_MODEL = process.env.BRIEF_LLM_OPENROUTER_MODEL || 'google/gemini-3.5-flash-lite';
-const BRIEF_LLM_MODEL_OVERRIDES = { openrouter: BRIEF_LLM_OPENROUTER_MODEL };
+export const BRIEF_LLM_MODEL_OVERRIDES = { openrouter: BRIEF_LLM_OPENROUTER_MODEL };
+
+// Waits before re-sending a brief LLM call that got no HTTP response. On
+// 2026-12-11 this container lost egress three times in 12 minutes, for 30 to
+// 70 s each; every call in those bursts failed with a bare "fetch failed" and
+// five users got stub briefs. The last send goes out about 90 s after the
+// first, past a 70 s outage with margin; HTTP errors and timeouts are not
+// retried.
+export const BRIEF_LLM_NETWORK_RETRY_DELAYS_MS = [2_000, 8_000, 20_000, 30_000, 30_000];
 
 // ── whyMatters (per story) ─────────────────────────────────────────────────
 // The pure helpers (`WHY_MATTERS_SYSTEM`, `buildWhyMattersUserPrompt` (aliased
@@ -271,6 +279,7 @@ export async function generateWhyMatters(story, deps) {
       timeoutMs: 10_000,
       allowedProviders: BRIEF_LLM_ALLOWED_PROVIDERS,
       modelOverrides: BRIEF_LLM_MODEL_OVERRIDES,
+      networkRetryDelaysMs: BRIEF_LLM_NETWORK_RETRY_DELAYS_MS,
       stage: 'brief-whymatters-cron',
     });
   } catch {
@@ -431,6 +440,7 @@ export async function generateStoryDescription(story, deps) {
       timeoutMs: 10_000,
       allowedProviders: BRIEF_LLM_ALLOWED_PROVIDERS,
       modelOverrides: BRIEF_LLM_MODEL_OVERRIDES,
+      networkRetryDelaysMs: BRIEF_LLM_NETWORK_RETRY_DELAYS_MS,
       stage: 'brief-description-cron',
     });
   } catch {
@@ -1053,6 +1063,7 @@ export async function generateDigestProse(userId, stories, sensitivity, deps, ct
       timeoutMs: 15_000,
       allowedProviders: BRIEF_LLM_ALLOWED_PROVIDERS,
       modelOverrides: BRIEF_LLM_MODEL_OVERRIDES,
+      networkRetryDelaysMs: BRIEF_LLM_NETWORK_RETRY_DELAYS_MS,
       stage: 'brief-digest-cron',
     });
   } catch (err) {

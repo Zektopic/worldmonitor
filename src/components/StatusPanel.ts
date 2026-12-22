@@ -44,7 +44,7 @@ const WORLD_APIS = new Set([
   'Cyber Threats API', 'BIS', 'WTO', 'SupplyChain', 'OFAC', 'Signal Aggregator'
 ]);
 
-import { t } from '../services/i18n';
+import { getLocale, t } from '../services/i18n';
 import { Panel } from './Panel';
 
 /** Compact digest coverage summary rendered as the panel's status row (#7085). */
@@ -79,7 +79,13 @@ const DIGEST_COVERAGE_EXPLANATIONS: Record<Exclude<DigestCoverageSummary['state'
   unknown: 'the news service did not report coverage',
 };
 
-const formatCount = (n: number): string => n.toLocaleString('en-US');
+/**
+ * Least share of feeds that must finish for a deadline-cut build with every
+ * category covered to read as complete. Below it most of the pool is missing.
+ */
+const DEADLINE_COMPLETE_FEED_SHARE = 0.9;
+
+const formatCount = (n: number): string => n.toLocaleString(getLocale());
 
 function formatAge(seconds: number): string {
   if (seconds < 60) return 'under a minute';
@@ -111,7 +117,6 @@ function staleExplanation(coverage: DigestCoverageSummary): string {
 export class StatusPanel extends Panel {
   private feeds: Map<string, FeedStatus> = new Map();
   private apis: Map<string, ApiStatus> = new Map();
-  private digestCoverage: DigestCoverageSummary | null = null;
   private digestCoverageRow: HTMLElement | null = null;
   private allowedFeeds!: Set<string>;
   private allowedApis!: Set<string>;
@@ -148,10 +153,27 @@ export class StatusPanel extends Panel {
    * an accessible name and a short explanation, announced politely.
    */
   public updateDigestCoverage(coverage: DigestCoverageSummary): void {
-    this.digestCoverage = coverage;
-    const explanation = coverage.state === 'stale'
+    // The server also reports partial when the build hit its fetch deadline
+    // with every category covered. When nearly every feed still finished, a
+    // reader sees the same thing as a complete build that lost a few feeds to
+    // errors, so call it complete. A deadline that left most feeds unfinished
+    // stays partial (prod 2026-11-18: 137/955 feeds at 18/18 categories).
+    const allCategoriesCovered = coverage.categoriesTotal > 0
+      && coverage.categoriesCompleted === coverage.categoriesTotal
+      && coverage.missingCategories.length === 0;
+    const deadlineOnly = coverage.state === 'partial'
+      && allCategoriesCovered
+      && coverage.feedsCompleted >= coverage.feedsTotal * DEADLINE_COMPLETE_FEED_SHARE;
+    const state = deadlineOnly ? 'complete' : coverage.state;
+    const incompleteFeeds = Math.max(0, coverage.feedsTotal - coverage.feedsCompleted);
+    // The explanation goes in the tooltip only; the footer shows the counts.
+    // The incomplete count mixes deadline aborts with feed errors, so it
+    // names neither cause.
+    const explanation = state === 'stale'
       ? staleExplanation(coverage)
-      : DIGEST_COVERAGE_EXPLANATIONS[coverage.state];
+      : coverage.state === 'partial' && allCategoriesCovered && incompleteFeeds > 0
+        ? `every configured category was covered; ${formatCount(incompleteFeeds)} ${incompleteFeeds === 1 ? 'feed' : 'feeds'} did not complete`
+        : DIGEST_COVERAGE_EXPLANATIONS[state];
     // The digest shows at most 20 stories per category, so the served slice
     // understates how many publishers fed this cycle. Report the ranked pool
     // when the server sent it.
@@ -162,8 +184,8 @@ export class StatusPanel extends Panel {
       ? ` (no completed feed: ${coverage.missingCategories.slice(0, 4).join(', ')}${coverage.missingCategories.length > 4 ? ', …' : ''})`
       : '';
     const text = coverage.state === 'unavailable' || coverage.state === 'unknown'
-      ? `News coverage: ${coverage.state} — ${explanation}`
-      : `News coverage: ${coverage.state} — ${breadth}, feeds ${coverage.feedsCompleted}/${coverage.feedsTotal}, categories ${coverage.categoriesCompleted}/${coverage.categoriesTotal}${missing} (${explanation})`;
+      ? `News coverage: ${coverage.state}`
+      : `News coverage: ${state} — ${breadth}, feeds ${coverage.feedsCompleted}/${coverage.feedsTotal}, categories ${coverage.categoriesCompleted}/${coverage.categoriesTotal}${missing}`;
     if (!this.digestCoverageRow) {
       this.digestCoverageRow = h('div', {
         className: 'digest-coverage-row',
@@ -174,24 +196,31 @@ export class StatusPanel extends Panel {
       this.element.appendChild(this.digestCoverageRow);
     }
     this.ensureCoverageRowMounted();
-    this.digestCoverageRow.textContent = text;
+    const reason = `${explanation.charAt(0).toUpperCase()}${explanation.slice(1)}.`;
+    // The footer shows only the state and counts. The reason stays in the
+    // live region as visually hidden text, because assistive tech does not
+    // reliably expose title (PR #10988 review).
+    this.digestCoverageRow.replaceChildren(
+      h('span', { className: 'digest-coverage-text' }, text),
+      h('span', { className: 'wm-visually-hidden' }, `. ${reason}`),
+    );
+    // The compact footer (#10461) ellipsizes this row on one line; the
+    // tooltip keeps the full text plus the reason for pointer users.
+    this.digestCoverageRow.title = `${text}. ${reason}`;
   }
 
   /**
    * Nothing else mounts this panel — it is otherwise a write-only data sink
    * (no getElement() callers), so the row must reach the document from here
    * or it renders into a detached node no user or screen reader can see.
-   * The site footer always exists by the first digest load (layout Phase 1
-   * precedes data loading), so a missing footer only means a non-dashboard
-   * document; the row then stays detached rather than throwing.
+   * The compact site footer (#10461) always exists by the first digest load
+   * (layout Phase 1 precedes data loading), so a missing footer only means a
+   * non-dashboard document; the row then stays detached rather than throwing.
+   * CSS keeps the row on the same 28px footer line via ellipsis.
    */
   private ensureCoverageRowMounted(): void {
     if (this.element.isConnected) return;
     document.querySelector('.site-footer')?.appendChild(this.element);
-  }
-
-  public getDigestCoverage(): DigestCoverageSummary | null {
-    return this.digestCoverage;
   }
 
   public updateFeed(name: string, status: Partial<FeedStatus>): void {
@@ -208,28 +237,12 @@ export class StatusPanel extends Panel {
     this.onUpdate?.();
   }
 
-  public setFeedDisabled(name: string): void {
-    const existing = this.feeds.get(name);
-    if (existing) {
-      this.feeds.set(name, { ...existing, status: 'disabled', itemCount: 0, lastUpdate: null });
-      this.onUpdate?.();
-    }
-  }
-
-  public setApiDisabled(name: string): void {
-    const existing = this.apis.get(name);
-    if (existing) {
-      this.apis.set(name, { ...existing, status: 'disabled' });
-      this.onUpdate?.();
-    }
-  }
-
   public formatTime(date: Date): string {
     const now = Date.now();
     const diff = now - date.getTime();
     if (diff < 60000) return 'just now';
     if (diff < 3600000) return `${Math.floor(diff / 60000)}m ago`;
-    return date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+    return date.toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' });
   }
 
   public getElement(): HTMLElement {

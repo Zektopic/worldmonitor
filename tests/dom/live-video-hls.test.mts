@@ -9,7 +9,7 @@ const hlsjs = vi.hoisted(() => {
 
   /** Stands in for hls.js: the test plays the part of the playlist loader. */
   class FakeHls {
-    static readonly Events = { LEVEL_LOADED: 'hlsLevelLoaded', ERROR: 'hlsError', BUFFER_CREATED: 'hlsBufferCreated' } as const;
+    static readonly Events = { MANIFEST_LOADED: 'hlsManifestLoaded', LEVEL_LOADED: 'hlsLevelLoaded', ERROR: 'hlsError', BUFFER_CREATED: 'hlsBufferCreated' } as const;
     static isSupported(): boolean {
       return true;
     }
@@ -34,6 +34,10 @@ const hlsjs = vi.hoisted(() => {
 
     loadLivePlaylist(): void {
       this.listeners.get(FakeHls.Events.LEVEL_LOADED)?.(FakeHls.Events.LEVEL_LOADED, { details: { live: true } });
+    }
+
+    raiseFatal(details: string, code?: number): void {
+      this.listeners.get(FakeHls.Events.ERROR)?.(FakeHls.Events.ERROR, { fatal: true, details, response: code === undefined ? undefined : { code } });
     }
   }
 
@@ -205,6 +209,8 @@ describe('live video HLS transport', () => {
   it('never shows a live playlist that sits on a stalled frame as live, and fails it as not started at the deadline', async () => {
     const tile = await openLivePlaylistTile();
     expect(tile.video.paused).toBe(false);
+    // Playing, with metadata but no frame ahead of the playhead.
+    Object.defineProperty(tile.video, 'readyState', { configurable: true, value: 1 /* HAVE_METADATA */ });
 
     await vi.advanceTimersByTimeAsync(LIVE_VIDEO_TIMING.verdictDeadlineMs - LIVE_VIDEO_TIMING.pollMs);
     expect(everShownLive(tile)).toBe(false);
@@ -214,7 +220,7 @@ describe('live video HLS transport', () => {
     expect(everShownLive(tile)).toBe(false);
     expect(lastState(tile)).toEqual({ phase: 'offline', reason: 'not-live', watchUrl: null });
     expect(tile.container.querySelector('video')).toBeNull();
-    expect(analytics.track).toHaveBeenCalledWith('live-video-attempt-failed', { slot: 'webcams/hls-test', kind: 'hls', outcome: 'not-started' });
+    expect(analytics.track).toHaveBeenCalledWith('live-video-attempt-failed', { slot: 'webcams/hls-test', kind: 'hls', outcome: 'not-started', detail: 'buffering' });
   });
 
   it('goes live only once the media clock has advanced a full second while playing', async () => {

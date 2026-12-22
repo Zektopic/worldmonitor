@@ -1,7 +1,8 @@
-// The hosted product MCP transport has one public endpoint. Keep this policy
+// The hosted product MCP transport has one canonical origin. Keep this policy
 // dependency-free because it runs in both Vercel middleware and the Edge API
 // handler that receives rewritten and dotted well-known paths.
 export const MCP_CANONICAL_ENDPOINT = 'https://worldmonitor.app/mcp';
+export const MCP_CLAUDE_DIRECTORY_PATH = '/mcp/claude';
 export const MCP_CANONICAL_ORIGIN = 'https://worldmonitor.app';
 export const MCP_CANONICAL_LINK = `<${MCP_CANONICAL_ENDPOINT}>; rel="canonical"`;
 export const MCP_CANONICAL_ENDPOINT_ERROR_CODE = -32000;
@@ -26,8 +27,13 @@ export const MCP_PRODUCTION_ALIAS_LABELS = [
 // well-known server cards keep redirecting. api. stays served because its OAuth
 // discovery names itself as the resource: connectors configured with the api.
 // host's /mcp (Claude-User sent ~1,300 requests a day on 2026-11-06) completed
-// consent and token exchange, then got 410 on every call.
-export const MCP_SERVED_ALIAS_LABELS = ['api'] as const;
+// consent and token exchange, then got 410 on every call. www. is served for
+// the same reason: its discovery names itself too, and a connector given
+// the www. host's /mcp got 410 before any sign-in challenge
+// ("Couldn't start sign-in"). A POST redirect cannot fix either host: the
+// OAuth resource is bound to the URL the user typed, and a cross-origin
+// redirect drops the Authorization header.
+export const MCP_SERVED_ALIAS_LABELS = ['api', 'www'] as const;
 
 // Aliases whose MCP paths are retired: GET/HEAD 308, transport operations 410.
 export const MCP_RETIRED_ALIAS_LABELS = MCP_PRODUCTION_ALIAS_LABELS.filter(
@@ -42,10 +48,11 @@ const MCP_SERVED_ALIAS_HOSTS: ReadonlySet<string> = new Set(
   MCP_SERVED_ALIAS_LABELS.map((label) => `${label}.worldmonitor.app`),
 );
 
-const MCP_TRANSPORT_PATHS: ReadonlySet<string> = new Set(['/mcp', '/api/mcp']);
+const MCP_TRANSPORT_PATHS: ReadonlySet<string> = new Set(['/mcp', MCP_CLAUDE_DIRECTORY_PATH, '/api/mcp']);
 
 export const MCP_PRODUCT_PATHS = [
   '/mcp',
+  MCP_CLAUDE_DIRECTORY_PATH,
   '/api/mcp',
   '/.well-known/mcp',
   '/.well-known/mcp.json',

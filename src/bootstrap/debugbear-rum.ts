@@ -36,8 +36,8 @@ import { getDeviceTier } from '../utils/device-tier';
 type DebugBearRumEvent =
   | ['presampling', number]
   | ['error' | 'unhandledrejection', Event]
-  | ['metric1' | 'metric2' | 'metric3', number]
-  | ['tag1' | 'tag2' | 'tag3' | 'tag4', string];
+  | ['metric1' | 'metric2' | 'metric3' | 'metric4', number]
+  | ['tag1' | 'tag2' | 'tag3' | 'tag4' | 'tag5', string];
 
 declare global {
   interface Window {
@@ -56,6 +56,11 @@ export function shouldEnableDebugBearRum(hostname: string): boolean {
 /** Identifies a Sentry frame emitted by the configured DebugBear collector. */
 export function isDebugBearRumScriptFrame(filename: string): boolean {
   return DEBUGBEAR_RUM_SCRIPT_PATHNAMES.some((path) => filename.endsWith(path)) || /debugbear/i.test(filename);
+}
+
+/** WebDriver and CDP-driven browsers expose navigator.webdriver === true. */
+export function isAutomatedBrowser(): boolean {
+  return typeof navigator !== 'undefined' && navigator.webdriver === true;
 }
 
 function loadDebugBearRumScript(): void {
@@ -92,6 +97,10 @@ function abandonDebugBearRum(): void {
 export function initDebugBearRum(): void {
   if (debugBearRumStarted || typeof window === 'undefined' || typeof document === 'undefined') return;
   if (!shouldEnableDebugBearRum(window.location.hostname)) return;
+  // Email link scanners open campaign links in automated Chrome and click
+  // every price and toggle; their software-rendered 1920x1080 views raised
+  // RUM alerts on /, /pro and /dashboard (2026-12-07) that no visitor saw.
+  if (isAutomatedBrowser()) return;
   if (Math.random() * 100 >= DEBUGBEAR_RUM_SAMPLE_RATE) return;
 
   debugBearRumStarted = true;
@@ -129,6 +138,37 @@ export function isDebugBearRumActive(): boolean {
   return debugBearRumStarted;
 }
 
+// The pinned collector reports the URLs of resources that start within
+// max(10 s, TTFB + 3 s) of navigation, query strings included, and its
+// beforeSend hook cannot edit them. Re-derive this before bumping the version.
+const COLLECTOR_REQUEST_WINDOW_MS = 10_000;
+const COLLECTOR_REQUEST_WINDOW_AFTER_TTFB_MS = 3_000;
+const COLLECTOR_REQUEST_WINDOW_MARGIN_MS = 1_000;
+
+/** When a request started now falls outside what the collector reports, in page time. */
+export function debugBearRequestWindowEndMs(responseStartMs: number): number {
+  return Math.max(COLLECTOR_REQUEST_WINDOW_MS, responseStartMs + COLLECTOR_REQUEST_WINDOW_AFTER_TTFB_MS) + COLLECTOR_REQUEST_WINDOW_MARGIN_MS;
+}
+
+/** Resolves once a request URL that names a user-picked place would stay out of the RUM payload. */
+export function afterDebugBearRequestWindow(signal: AbortSignal): Promise<void> {
+  if (!debugBearRumStarted) return Promise.resolve();
+  const navigation = performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined;
+  const waitMs = debugBearRequestWindowEndMs(navigation?.responseStart ?? 0) - performance.now();
+  if (waitMs <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, waitMs);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Page-level bootstrap transfer fields. One tier is selected per page so a
  * later tier cannot overwrite the same DebugBear custom slots. The payload
@@ -144,6 +184,16 @@ export function reportBootstrapTransferRum(sample: BootstrapTransferRumSample): 
     ['tag2', sample.outcome],
     ['tag3', sample.device_class],
   );
+}
+
+/**
+ * The north-star timing from first-data-mark.ts: `metric4` is ms from
+ * navigation start to the first real data painted, `tag5` names what painted
+ * it (`shell-brief`, `shell-headlines` or a panel id).
+ */
+export function reportFirstDataRum(ms: number, source: string): void {
+  if (!debugBearRumStarted || typeof window === 'undefined' || !window.dbbRum) return;
+  window.dbbRum.push(['metric4', ms], ['tag5', source]);
 }
 
 export function resetDebugBearRumForTesting(): void {

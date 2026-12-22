@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { before, describe, it } from 'node:test';
+import { before, beforeEach, describe, it } from 'node:test';
 import nodePath, { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { NEWS_LANGUAGES } from '../src/shared/public-rpc-cache';
 
 import {
   ATTEMPT_META_TTL_S,
@@ -36,8 +37,10 @@ describe('durable last-good policy (#7084)', () => {
     assert.notEqual(lastGoodKey('full', 'en'), lastGoodKey('tech', 'en'));
   });
 
-  it('clamps scope keys to known-shape variants and 2-letter languages', () => {
-    assert.ok(isEligibleScope('full', 'en'));
+  it('accepts supported digest languages and rejects unsupported scope keys', () => {
+    for (const lang of NEWS_LANGUAGES) assert.ok(isEligibleScope('full', lang), lang);
+    assert.ok(!isEligibleScope('full', 'zz'));
+    assert.ok(!isEligibleScope('full', 'zzz'));
     assert.ok(!isEligibleScope('full', 'english'));
     assert.ok(!isEligibleScope('../etc', 'en'));
     assert.ok(!isEligibleScope('full', 'E1'));
@@ -261,6 +264,7 @@ describe('durable last-good wiring (#7084)', () => {
     // copy of _shared/response-headers, so its WeakMap is a different instance
     // from anything this file could import directly -- stub it instead.
     noCache: [] as unknown[],
+    responseHeaders: new Map<unknown, Record<string, string>>(),
     // #7084: false models a deployment with no Redis configured at all, which
     // must read as "no revocation store exists" (readable), NOT as a failed
     // read — the two were conflated and blanked the endpoint on preview
@@ -284,6 +288,7 @@ describe('durable last-good wiring (#7084)', () => {
       'export async function readCachedJson(k) { s.readCalls.push(k); return s.reads.get(k) ?? { status: "miss" }; }',
       'export async function setCachedJson(k, v, t) { s.writes.push({ key: k, value: v, ttl: t }); return s.writeResult; }',
       'export async function setCachedJsonIfAbsent() { return false; }',
+      'export async function compareAndDeleteRedisKey() { return false; }',
       'export async function cachedFetchJson() { return null; }',
       'export async function cachedFetchJsonWithMeta(k, _t, _f, _n, o) { s.fetchKeys.push(k); const r = s.fetchMeta ?? { data: null, source: "skipped", leader: false }; if (r.data && r.source === "fresh" && r.leader) await o?.onPositiveResult?.(r.data); return r; }',
       'export async function getCachedJson() { return null; }',
@@ -295,7 +300,7 @@ describe('durable last-good wiring (#7084)', () => {
     ].join('\n');
     const result = await build({
       stdin: {
-        contents: "export * from './server/worldmonitor/news/v1/list-feed-digest.ts'; export { createNewsServiceRoutes } from './src/generated/server/worldmonitor/news/v1/service_server.ts';",
+        contents: "export * from './server/worldmonitor/news/v1/list-feed-digest.ts'; export { createNewsServiceRoutes } from './src/generated/server/worldmonitor/news/v1/service_server.ts'; export { __resetRevocationMemoForTest } from './server/_shared/digest-revocations.ts';",
         loader: 'ts',
         resolveDir: root,
         sourcefile: 'digest-lastgood-test-entry.ts',
@@ -335,6 +340,7 @@ describe('durable last-good wiring (#7084)', () => {
             contents: [
               'const s = globalThis.__digestRedisStub;',
               'export function markNoCacheResponse(req) { s.noCache.push(req); }',
+              'export function setResponseHeader(req, key, value) { const cur = s.responseHeaders.get(req) ?? {}; cur[key] = value; s.responseHeaders.set(req, cur); }',
               'export function drainResponseHeaders() { return undefined; }',
             ].join('\n'),
             loader: 'js',
@@ -346,6 +352,9 @@ describe('durable last-good wiring (#7084)', () => {
     assert.ok(source, 'esbuild must emit the digest harness');
     mod = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
   });
+
+  // Each test sets its own revocations; drop the previous test's memoized read.
+  beforeEach(() => mod.__resetRevocationMemoForTest());
 
   const reset = () => {
     stub.reads.clear();
@@ -360,6 +369,7 @@ describe('durable last-good wiring (#7084)', () => {
     stub.fetchKeys.length = 0;
     stub.redisConfigured = true;
     stub.noCache.length = 0;
+    stub.responseHeaders.clear();
     stub.captures.length = 0;
     mod.__testing__.fallbackDigestCache.clear();
     mod.__testing__.lastGoodStoreTesting.activeAttempts.clear();
@@ -833,6 +843,33 @@ describe('durable last-good wiring (#7084)', () => {
       false,
       'healthy/cache-hit requests must not read the large last-good body',
     );
+  });
+
+  it('publishes canonical and last-good records for every accepted language on Edge and sidecar', async () => {
+    const originalMode = process.env.LOCAL_API_MODE;
+    try {
+      for (const lang of NEWS_LANGUAGES) {
+        const canonicalKey = `news:digest:v1:full:${lang}`;
+        const data = body(['https://a/1'], COVERAGE, new Date().toISOString());
+        delete process.env.LOCAL_API_MODE;
+        reset();
+        stub.pipeline = async (commands) => commands.map((command: any) => ({ result: command[0] === 'EVAL' ? 1 : [] }));
+        stub.fetchMeta = { data, source: 'fresh', leader: true };
+        await mod.listFeedDigest(ctx(), { variant: 'full', lang });
+        assert.equal(evalCalls().length, 1, `${lang}: fresh Edge build publishes once`);
+        const command = evalCalls()[0] as string[];
+        assert.equal(command[3], lastGoodKey('full', lang));
+        assert.equal(command[6], canonicalKey);
+
+        reset();
+        process.env.LOCAL_API_MODE = 'tauri-sidecar';
+        assert.equal(await mod.__testing__.publishAcceptedSnapshot('full', lang, data, canonicalKey), 'accepted');
+        assert.deepEqual(stub.writes.map(write => write.key), [lastGoodKey('full', lang), canonicalKey]);
+      }
+    } finally {
+      if (originalMode === undefined) delete process.env.LOCAL_API_MODE;
+      else process.env.LOCAL_API_MODE = originalMode;
+    }
   });
 
   it('a real BUILD does publish the snapshot', async () => {
@@ -1341,6 +1378,25 @@ describe('durable last-good wiring (#7084)', () => {
     assert.ok(Date.now() - started < 2_000, 'the absolute deadline must bound every unresolved tail');
   });
 
+  // The revocation read starts at t=0 and is usually long settled when a slow
+  // build (a rare language on a cold isolate) finishes past the deadline.
+  // Answering "unreadable" then threw the built digest away and served empty.
+  it('a value that already settled is returned even when the deadline has passed', async () => {
+    const settled = Promise.resolve({ urls: new Set<string>(), readable: true });
+    await settled;
+    const result = await mod.__testing__.settleBeforeDeadline(
+      settled,
+      Date.now() - 1,
+      { urls: new Set<string>(), readable: false },
+    );
+    assert.equal(result.readable, true);
+    const pending = await mod.__testing__.settleBeforeDeadline(new Promise(() => {}), Date.now() - 1, 'unavailable');
+    assert.equal(pending, 'unavailable', 'a past deadline never waits on an unsettled read');
+    const failed = Promise.reject(new Error('read failed'));
+    await failed.catch(() => {});
+    assert.equal(await mod.__testing__.settleBeforeDeadline(failed, Date.now() - 1, 'unavailable'), 'unavailable');
+  });
+
   it('a completed build is not relabeled as failed when publication crosses the response deadline', async () => {
     reset();
     let slot = mod.__testing__.beginDigestAttempt('full', 'en', new Date(NOW).toISOString());
@@ -1369,5 +1425,135 @@ describe('durable last-good wiring (#7084)', () => {
     assert.equal(out.coverage.state, 'unavailable');
     assert.equal(out.coverage.attemptedAt, COVERAGE.attemptedAt);
     assert.equal(out.coverage.staleReason, '', 'a revocation outage is not a failed-build reason');
+  });
+
+  it('non-English degraded request with no own last-good falls back to the English durable snapshot', async () => {
+    reset();
+    const failedAtMs = NOW - 30_000;
+    stub.reads.set(attemptMetaKey('full', 'el'), {
+      status: 'hit',
+      value: { ts: failedAtMs, outcome: 'empty-rebuild' },
+    });
+    stub.reads.set(lastGoodKey('full', 'el'), { status: 'miss' });
+    stub.reads.set(lastGoodKey('full', 'en'), {
+      status: 'hit',
+      value: {
+        acceptedAt: Date.now() - 60_000, categoryCount: 1, itemCount: 1,
+        data: body(['https://en-durable/1'], COVERAGE),
+      },
+    });
+    stub.fetchMeta = { data: null, source: 'cache', leader: false };
+    const c = ctx();
+    const out = await mod.listFeedDigest(c, { variant: 'full', lang: 'el' });
+    assert.equal(out.coverage.state, 'stale');
+    assert.equal(out.coverage.servedStale, true);
+    assert.equal(out.coverage.staleReason, 'empty-rebuild');
+    assert.equal(out.coverage.attemptedAt, new Date(failedAtMs).toISOString());
+    assert.deepEqual(out.categories.politics.items.map((i: any) => i.link), ['https://en-durable/1']);
+    assert.ok(stub.noCache.includes(c.request), 'cross-language fallback must stay no-store');
+    assert.equal(stub.responseHeaders.get(c.request)?.['X-Digest-Fallback-Lang'], 'en');
+    assert.equal(mod.__testing__.fallbackDigestCache.has('full:el'), false, 'must not pollute the requested language isolate cache');
+    assert.equal(smembersCalls().length, 1, 'one revocation read across all replay tiers');
+  });
+
+  it('non-English degraded request falls back to the English isolate entry when durable snapshots miss', async () => {
+    reset();
+    stub.reads.set(lastGoodKey('full', 'el'), { status: 'miss' });
+    stub.reads.set(lastGoodKey('full', 'en'), { status: 'miss' });
+    mod.__testing__.fallbackDigestCache.set('full:en', {
+      data: body(['https://en-isolate/1'], COVERAGE),
+      ts: Date.now() - 60_000,
+    });
+    stub.fetchMeta = { data: null, source: 'cache', leader: false };
+    const c = ctx();
+    const out = await mod.listFeedDigest(c, { variant: 'full', lang: 'el' });
+    assert.equal(out.coverage.state, 'stale');
+    assert.equal(out.coverage.servedStale, true);
+    assert.equal(out.coverage.staleReason, 'empty-rebuild');
+    assert.deepEqual(out.categories.politics.items.map((i: any) => i.link), ['https://en-isolate/1']);
+    assert.equal(stub.responseHeaders.get(c.request)?.['X-Digest-Fallback-Lang'], 'en');
+    assert.equal(smembersCalls().length, 1);
+  });
+
+  it('non-English degraded request prefers its own warm isolate copy over the English durable snapshot', async () => {
+    reset();
+    stub.reads.set(lastGoodKey('full', 'el'), { status: 'miss' });
+    stub.reads.set(lastGoodKey('full', 'en'), {
+      status: 'hit',
+      value: {
+        acceptedAt: Date.now() - 60_000, categoryCount: 1, itemCount: 1,
+        data: body(['https://en-durable/1'], COVERAGE),
+      },
+    });
+    mod.__testing__.fallbackDigestCache.set('full:el', {
+      data: body(['https://el-isolate/1'], COVERAGE),
+      ts: Date.now() - 60_000,
+    });
+    stub.fetchMeta = { data: null, source: 'cache', leader: false };
+    const c = ctx();
+    const out = await mod.listFeedDigest(c, { variant: 'full', lang: 'el' });
+    assert.equal(out.coverage.state, 'stale');
+    assert.deepEqual(out.categories.politics.items.map((i: any) => i.link), ['https://el-isolate/1']);
+    assert.equal(stub.responseHeaders.get(c.request)?.['X-Digest-Fallback-Lang'], undefined);
+    assert.equal(
+      stub.readCalls.includes(lastGoodKey('full', 'en')),
+      false,
+      'must not read the English snapshot when the requested language isolate entry served',
+    );
+  });
+
+  it('non-English fallback fails closed on unreadable revocations and suppresses revoked URLs', async () => {
+    reset();
+    stub.pipeline = async () => [{ error: 'ERR' }];
+    stub.reads.set(lastGoodKey('full', 'el'), { status: 'miss' });
+    stub.reads.set(lastGoodKey('full', 'en'), {
+      status: 'hit',
+      value: {
+        acceptedAt: Date.now() - 60_000, categoryCount: 1, itemCount: 1,
+        data: body(['https://en-durable/1'], COVERAGE),
+      },
+    });
+    mod.__testing__.fallbackDigestCache.set('full:en', {
+      data: body(['https://en-isolate/1'], COVERAGE),
+      ts: Date.now() - 60_000,
+    });
+    stub.fetchMeta = { data: null, source: 'cache', leader: false };
+    const closed = await mod.listFeedDigest(ctx(), { variant: 'full', lang: 'el' });
+    assert.equal(closed.coverage.state, 'unavailable');
+    assert.deepEqual(closed.categories, {});
+    assert.equal(
+      stub.readCalls.includes(lastGoodKey('full', 'en')),
+      false,
+      'must not read the English snapshot when revocations are unreadable',
+    );
+
+    reset();
+    stub.pipeline = async (cmds) => cmds.some((c: any) => c[0] === 'SMEMBERS')
+      ? [{ result: ['https://en-durable/revoked'] }]
+      : [{ result: [] }];
+    stub.reads.set(lastGoodKey('full', 'el'), { status: 'miss' });
+    stub.reads.set(lastGoodKey('full', 'en'), {
+      status: 'hit',
+      value: {
+        acceptedAt: Date.now() - 60_000, categoryCount: 1, itemCount: 2,
+        data: body(['https://en-durable/revoked', 'https://en-durable/kept'], COVERAGE),
+      },
+    });
+    stub.fetchMeta = { data: null, source: 'cache', leader: false };
+    const filtered = await mod.listFeedDigest(ctx(), { variant: 'full', lang: 'el' });
+    assert.equal(filtered.coverage.state, 'stale');
+    assert.deepEqual(filtered.categories.politics.items.map((i: any) => i.link), ['https://en-durable/kept']);
+    assert.equal(filtered.coverage.itemsServed, 1);
+  });
+
+  it('non-English degraded request returns unavailable when both own and English copies are absent', async () => {
+    reset();
+    stub.reads.set(lastGoodKey('full', 'el'), { status: 'miss' });
+    stub.reads.set(lastGoodKey('full', 'en'), { status: 'miss' });
+    stub.fetchMeta = { data: null, source: 'cache', leader: false };
+    const out = await mod.listFeedDigest(ctx(), { variant: 'full', lang: 'el' });
+    assert.equal(out.coverage.state, 'unavailable');
+    assert.equal(out.coverage.staleReason, 'empty-rebuild');
+    assert.deepEqual(out.categories, {});
   });
 });

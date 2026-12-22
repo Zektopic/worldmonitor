@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppContext } from '@/app/app-context';
 import type { ConflictEvent } from '@/services/conflict';
+import { dataFreshness } from '@/services/data-freshness';
 import type { Earthquake } from '@/services/earthquakes';
-import type { SocialUnrestEvent } from '@/types';
+import type { ExposureCoverage, PopulationExposure, SocialUnrestEvent } from '@/types';
 
 const mocks = vi.hoisted(() => ({
   fetchEarthquakes: vi.fn(),
@@ -20,13 +21,13 @@ const mocks = vi.hoisted(() => ({
   fetchClimateAnomalies: vi.fn(),
   fetchSecurityAdvisories: vi.fn(),
   fetchUSNIFleetReport: vi.fn(),
+  ensureHydrated: vi.fn(),
   getHydratedData: vi.fn(),
   isDesktopRuntime: vi.fn(() => true),
   hasPremiumAccess: vi.fn(() => false),
   isInLearningMode: vi.fn(() => true),
   getCachedScores: vi.fn(() => null),
   getSignalAggregator: vi.fn(),
-  enrichEventsWithExposure: vi.fn(),
 }));
 
 vi.mock('@/services/earthquakes', async (importOriginal) => ({
@@ -95,6 +96,7 @@ vi.mock('@/services/usni-fleet', async (importOriginal) => ({
 
 vi.mock('@/services/bootstrap', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/services/bootstrap')>(),
+  ensureHydrated: mocks.ensureHydrated,
   getHydratedData: mocks.getHydratedData,
 }));
 
@@ -121,11 +123,6 @@ vi.mock('@/services/cached-risk-scores', async (importOriginal) => ({
 vi.mock('@/app/lazy-services', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/app/lazy-services')>(),
   getSignalAggregator: mocks.getSignalAggregator,
-}));
-
-vi.mock('@/services/population-exposure', async (importOriginal) => ({
-  ...await importOriginal<typeof import('@/services/population-exposure')>(),
-  enrichEventsWithExposure: mocks.enrichEventsWithExposure,
 }));
 
 // #6677: move the data-loader graph transform into the file import phase.
@@ -156,6 +153,7 @@ const earthquake: Earthquake = {
   sourceUrl: 'https://example.test/eq-1',
   source: 'usgs',
   category: 'earthquake',
+  agencyIds: {},
 };
 
 const protestEvent = {
@@ -208,11 +206,13 @@ async function makeLoader() {
   const refreshOpenCountryTimeline = vi.fn();
   const ctx = {
     intelligenceCache: {},
+    inFlight: new Set<string>(),
     mapLayers: {},
     map: {
       setEarthquakes: vi.fn(),
       setNaturalEvents: vi.fn(),
       setProtests: vi.fn(),
+      setLayerLoading: vi.fn(),
       setLayerReady: vi.fn(),
       setMilitaryFlights: vi.fn(),
       setMilitaryVessels: vi.fn(),
@@ -253,6 +253,7 @@ describe('DataLoaderManager cache-to-timeline callbacks', () => {
     mocks.fetchClimateAnomalies.mockReset().mockRejectedValue(new Error('climate unused'));
     mocks.fetchSecurityAdvisories.mockReset().mockRejectedValue(new Error('advisories unused'));
     mocks.fetchUSNIFleetReport.mockReset().mockResolvedValue(null);
+    mocks.ensureHydrated.mockReset().mockResolvedValue(undefined);
     mocks.getHydratedData.mockReset().mockReturnValue(undefined);
     mocks.isDesktopRuntime.mockReset().mockReturnValue(true);
     mocks.hasPremiumAccess.mockReset().mockReturnValue(false);
@@ -264,11 +265,11 @@ describe('DataLoaderManager cache-to-timeline callbacks', () => {
       ingestFlights: vi.fn(),
       ingestVessels: vi.fn(),
     });
-    mocks.enrichEventsWithExposure.mockReset().mockResolvedValue([]);
     vesselsModule.fetchMilitaryVessels.mockReset().mockResolvedValue({ vessels: [], clusters: [] });
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -323,6 +324,408 @@ describe('DataLoaderManager cache-to-timeline callbacks', () => {
     expect(refreshOpenCountryTimeline).toHaveBeenCalledOnce();
     expect(ctx.intelligenceCache.conflicts).toEqual(conflictData.events);
   });
+
+  it('limits only eligible locations and keeps UCDP estimates after a failed refresh', async () => {
+    const acled = {
+      ...protestEvent, id: 'aden', city: 'Aden', country: 'Yemen', lat: 12.8, lon: 45,
+      hasPreciseLocation: true,
+    };
+    const ucdp = {
+      id: 'taiz', locationName: 'Taiz', country: 'Yemen', latitude: 13.58, longitude: 44.02,
+      type_of_violence: 'state-based', hasPreciseLocation: true,
+    };
+    const unsupportedAcled = Array.from({ length: 10 }, (_, i) => ({
+      ...acled, id: `unsupported-acled-${i}`, country: 'Chile', lat: -33.45, lon: -70.67,
+    }));
+    const unsupportedUcdp = Array.from({ length: 10 }, (_, i) => ({
+      ...ucdp, id: `unsupported-ucdp-${i}`, latitude: 91,
+    }));
+    mocks.fetchProtestEvents.mockResolvedValue({ ...protestData, events: [...unsupportedAcled, acled] });
+    const fullFeed = (data: unknown[], fromCache: boolean) => ({
+      success: true, data, fromCache, exposure: { source: 'full-feed', events: data },
+    });
+    mocks.fetchUcdpEvents
+      .mockResolvedValueOnce(fullFeed([...unsupportedUcdp, ucdp], false))
+      .mockResolvedValueOnce({ success: false, data: [] })
+      .mockResolvedValueOnce(fullFeed([ucdp], true))
+      .mockResolvedValueOnce(fullFeed([ucdp], false));
+    const { loader, ctx } = await makeLoader();
+    const recordUpdate = vi.spyOn(dataFreshness, 'recordUpdate');
+    const recordError = vi.spyOn(dataFreshness, 'recordError');
+    const setExposures = vi.fn<(exposures: PopulationExposure[], hasCachedUcdp: boolean, coverage?: ExposureCoverage) => void>();
+    ctx.panels['population-exposure'] = { setExposures } as unknown as AppContext['panels'][string];
+
+    await loader.loadIntelligenceSignals();
+    // App replaces this cache before each scheduled intelligence refresh.
+    ctx.intelligenceCache = {};
+    await loader.loadIntelligenceSignals();
+    ctx.intelligenceCache = {};
+    await loader.loadIntelligenceSignals();
+    ctx.intelligenceCache = {};
+    await loader.loadIntelligenceSignals();
+
+    expect(setExposures.mock.calls.map(([, hasCachedUcdp]) => hasCachedUcdp)).toEqual([false, true, true, false]);
+    expect(setExposures.mock.calls[0]?.[2]).toEqual({
+      totalEvents: 22, withoutPreciseLocation: 0, withoutEstimate: 20, atOtherPlaces: 0,
+    });
+    for (const [exposures] of setExposures.mock.calls) {
+      expect(exposures.map(exposure => exposure.eventId)).toEqual(['aden', 'taiz']);
+    }
+    expect(recordUpdate.mock.calls.filter(([source]) => source === 'worldpop')).toEqual([['worldpop', 2], ['worldpop', 2]]);
+    expect(recordError).toHaveBeenCalledWith('worldpop', 'Exposure source data unavailable');
+  });
+
+  it('uses separate UCDP exposure rows while preserving the UCDP panel projection', async () => {
+    const point = {
+      id: 'eligible', locationName: 'Taiz', country: 'Yemen', latitude: 13.58, longitude: 44.02,
+      type_of_violence: 'state-based', hasPreciseLocation: true,
+    };
+    const projected = Array.from({ length: 50 }, (_, i) => ({
+      ...point, id: `projected-${i}`, hasPreciseLocation: false,
+    }));
+    const aggregates = { UCDP_VIOLENCE_TYPE_STATE_BASED: { count: 51, totalDeaths: 0 } };
+    const hydrated = { events: projected, totalEvents: 51, aggregates, exposureEvents: [point] };
+    mocks.ensureHydrated.mockImplementation(async (key: string) => (key === 'ucdpEvents' ? hydrated : undefined));
+    mocks.fetchProtestEvents.mockResolvedValue({ ...protestData, events: [] });
+    const exposureCoverage = { totalEvents: 51, withoutPreciseLocation: 50, withoutEstimate: 0, atOtherPlaces: 0 };
+    mocks.fetchUcdpEvents.mockResolvedValueOnce({
+      success: true, data: projected, fromCache: false, aggregates,
+      exposure: { source: 'projection', events: [point], coverage: exposureCoverage },
+    });
+    const { loader, ctx } = await makeLoader();
+    const setExposures = vi.fn();
+    const setEvents = vi.fn();
+    ctx.panels['population-exposure'] = { setExposures } as unknown as AppContext['panels'][string];
+    ctx.panels['ucdp-events'] = { setEvents } as unknown as AppContext['panels'][string];
+
+    await loader.loadIntelligenceSignals();
+
+    expect(mocks.fetchUcdpEvents.mock.calls).toEqual([[hydrated]]);
+    expect(setEvents).toHaveBeenCalledExactlyOnceWith(projected, aggregates);
+    expect(setExposures).toHaveBeenCalledExactlyOnceWith(
+      [expect.objectContaining({ eventId: 'eligible' })], false, exposureCoverage,
+      expect.objectContaining({ ucdpIsProjection: true, ucdp: [expect.objectContaining({ id: 'eligible' })] }),
+    );
+  });
+
+  it('drops a late UCDP projection refresh after a newer full-feed layer load finishes', async () => {
+    const point = {
+      id: 'eligible', locationName: 'Taiz', country: 'Yemen', latitude: 13.58, longitude: 44.02,
+      type_of_violence: 'state-based', hasPreciseLocation: true,
+    };
+    const projected = [{ ...point, id: 'projected-late' }];
+    const full = [{ ...point, id: 'full-current' }];
+    const aggregates = { UCDP_VIOLENCE_TYPE_STATE_BASED: { count: 50, totalDeaths: 100 } };
+    let resolveProjection!: (value: unknown) => void;
+    const projectionPending = new Promise<unknown>((resolve) => { resolveProjection = resolve; });
+
+    mocks.fetchProtestEvents.mockResolvedValue({ ...protestData, events: [] });
+    mocks.ensureHydrated.mockImplementation((key: string) => (
+      key === 'ucdpEvents' ? projectionPending : Promise.resolve(undefined)
+    ));
+    mocks.fetchUcdpEvents.mockImplementation(async (hydrated?: unknown) => (
+      hydrated
+        ? {
+          success: true, data: projected, fromCache: false, aggregates,
+          exposure: { source: 'projection', events: projected, coverage: { totalEvents: 50, withoutPreciseLocation: 0, withoutEstimate: 0, atOtherPlaces: 0 } },
+        }
+        : {
+          success: true, data: full, fromCache: false, aggregates: undefined,
+          exposure: { source: 'full-feed', events: full },
+        }
+    ));
+
+    const { loader, ctx } = await makeLoader();
+    const recordError = vi.spyOn(dataFreshness, 'recordError');
+    const setExposures = vi.fn();
+    const setEvents = vi.fn();
+    const setUcdpEvents = vi.fn();
+    ctx.panels['population-exposure'] = { setExposures } as unknown as AppContext['panels'][string];
+    ctx.panels['ucdp-events'] = { setEvents } as unknown as AppContext['panels'][string];
+    (ctx.map as unknown as { setUcdpEvents: typeof setUcdpEvents }).setUcdpEvents = setUcdpEvents;
+
+    // 1. Scheduled refresh starts with the map layer off and parks on ensureHydrated.
+    ctx.mapLayers.ucdpEvents = false;
+    const slowProjectionRun = loader.loadIntelligenceSignals();
+    await vi.waitFor(() => {
+      expect(mocks.ensureHydrated).toHaveBeenCalledWith('ucdpEvents');
+      expect(mocks.fetchConflictEvents).toHaveBeenCalledTimes(1);
+      expect(mocks.fetchProtestEvents).toHaveBeenCalledTimes(1);
+    });
+
+    // 2. User turns the map layer on; its full-feed load completes first.
+    ctx.mapLayers.ucdpEvents = true;
+    await loader.loadIntelligenceSignals();
+    expect(setEvents).toHaveBeenCalledExactlyOnceWith(full, undefined);
+    expect(setUcdpEvents).toHaveBeenCalledExactlyOnceWith(full);
+    expect(setExposures).toHaveBeenCalledTimes(1);
+    expect(setExposures.mock.calls[0]?.[3]).toEqual(expect.objectContaining({ ucdpIsProjection: false }));
+
+    // 3. The earlier projection refresh finally settles: it must NOT overwrite
+    // the panel, map, or exposure state, and must NOT record a worldpop error.
+    resolveProjection({ events: projected, aggregates });
+    await slowProjectionRun;
+
+    expect(setEvents).toHaveBeenCalledTimes(1);
+    expect(setUcdpEvents).toHaveBeenCalledTimes(1);
+    expect(setExposures).toHaveBeenCalledTimes(1);
+    expect(recordError.mock.calls.filter(([source]) => source === 'worldpop')).toEqual([]);
+  });
+
+  it('replays a skipped ucdpEvents re-enable after a superseded locked layer load clears', async () => {
+    const point = {
+      id: 'eligible', locationName: 'Taiz', country: 'Yemen', latitude: 13.58, longitude: 44.02,
+      type_of_violence: 'state-based', hasPreciseLocation: true,
+    };
+    const staleFull = [{ ...point, id: 'stale-full' }];
+    const projected = [{ ...point, id: 'projected' }];
+    const freshFull = [{ ...point, id: 'fresh-full' }];
+    const aggregates = { UCDP_VIOLENCE_TYPE_STATE_BASED: { count: 50, totalDeaths: 100 } };
+
+    let resolveLoadA!: (value: unknown) => void;
+    const loadAPending = new Promise<unknown>((resolve) => { resolveLoadA = resolve; });
+    let resolveLoadBProjection!: (value: unknown) => void;
+    const loadBProjectionPending = new Promise<unknown>((resolve) => { resolveLoadBProjection = resolve; });
+
+    let fullFeedCall = 0;
+    mocks.fetchProtestEvents.mockResolvedValue({ ...protestData, events: [] });
+    mocks.ensureHydrated.mockImplementation((key: string) => (
+      key === 'ucdpEvents' ? loadBProjectionPending : Promise.resolve(undefined)
+    ));
+    mocks.fetchUcdpEvents.mockImplementation((hydrated?: unknown) => {
+      if (hydrated) {
+        return Promise.resolve({
+          success: true, data: projected, fromCache: false, aggregates,
+          exposure: { source: 'projection', events: projected },
+        });
+      }
+      fullFeedCall += 1;
+      if (fullFeedCall === 1) return loadAPending;
+      return Promise.resolve({
+        success: true, data: freshFull, fromCache: false, aggregates: undefined,
+        exposure: { source: 'full-feed', events: freshFull },
+      });
+    });
+
+    const { loader, ctx } = await makeLoader();
+    const setEvents = vi.fn();
+    const setUcdpEvents = vi.fn();
+    ctx.panels['ucdp-events'] = { setEvents } as unknown as AppContext['panels'][string];
+    (ctx.map as unknown as { setUcdpEvents: typeof setUcdpEvents }).setUcdpEvents = setUcdpEvents;
+
+    // 1. Enable UCDP, starting full-feed load A under the 'ucdpEvents' inFlight lock.
+    ctx.mapLayers.ucdpEvents = true;
+    const loadA = loader.loadDataForLayer('ucdpEvents');
+    await vi.waitFor(() => {
+      expect(mocks.fetchUcdpEvents).toHaveBeenCalledTimes(1);
+    });
+
+    // 2. Disable UCDP and enable climate; load B increments ucdpLoadGeneration.
+    ctx.mapLayers.ucdpEvents = false;
+    ctx.mapLayers.climate = true;
+    const loadB = loader.loadDataForLayer('climate');
+    await vi.waitFor(() => {
+      expect(mocks.ensureHydrated).toHaveBeenCalledWith('ucdpEvents');
+    });
+
+    // 3. Re-enable UCDP while load A still holds the 'ucdpEvents' lock.
+    ctx.mapLayers.ucdpEvents = true;
+    await loader.loadDataForLayer('ucdpEvents');
+
+    // 4. Both A (older generation) and B (started with layer off) settle and are
+    // discarded; releasing A's lock must replay the queued full-feed load.
+    resolveLoadA({
+      success: true, data: staleFull, fromCache: false, aggregates: undefined,
+      exposure: { source: 'full-feed', events: staleFull },
+    });
+    resolveLoadBProjection({ events: projected, aggregates });
+    await Promise.all([loadA, loadB]);
+
+    expect(setEvents).toHaveBeenCalledExactlyOnceWith(freshFull, undefined);
+    expect(setUcdpEvents).toHaveBeenCalledExactlyOnceWith(freshFull);
+  });
+
+  it('publishes independent unrest recovery against the latest accepted UCDP snapshot when UCDP is superseded', async () => {
+    const ucdpPoint = {
+      id: 'taiz', locationName: 'Taiz', country: 'Yemen', latitude: 13.58, longitude: 44.02,
+      type_of_violence: 'state-based', hasPreciseLocation: true,
+    };
+    const unrestPoint = {
+      ...protestEvent, id: 'aden', city: 'Aden', country: 'Yemen', lat: 12.8, lon: 45,
+      hasPreciseLocation: true,
+    };
+    const projected = [{ ...ucdpPoint, id: 'projected-late' }];
+    const full = [ucdpPoint];
+
+    let resolveRunAProtests!: (value: unknown) => void;
+    const runAProtestsPending = new Promise<unknown>((resolve) => { resolveRunAProtests = resolve; });
+    let resolveRunAProjection!: (value: unknown) => void;
+    const runAProjectionPending = new Promise<unknown>((resolve) => { resolveRunAProjection = resolve; });
+
+    let protestCalls = 0;
+    mocks.fetchProtestEvents.mockImplementation(() => {
+      protestCalls += 1;
+      return protestCalls === 1 ? runAProtestsPending : Promise.reject(new Error('run B unrest failed'));
+    });
+    mocks.ensureHydrated.mockImplementation((key: string) => (
+      key === 'ucdpEvents' ? runAProjectionPending : Promise.resolve(undefined)
+    ));
+    mocks.fetchUcdpEvents.mockImplementation(async (hydrated?: unknown) => (
+      hydrated
+        ? {
+          success: true, data: projected, fromCache: false,
+          exposure: { source: 'projection', events: projected },
+        }
+        : {
+          success: true, data: full, fromCache: false,
+          exposure: { source: 'full-feed', events: full },
+        }
+    ));
+
+    const { loader, ctx } = await makeLoader();
+    const recordError = vi.spyOn(dataFreshness, 'recordError');
+    const recordUpdate = vi.spyOn(dataFreshness, 'recordUpdate');
+    const setExposures = vi.fn();
+    const setEvents = vi.fn();
+    const setUcdpEvents = vi.fn();
+    ctx.panels['population-exposure'] = { setExposures } as unknown as AppContext['panels'][string];
+    ctx.panels['ucdp-events'] = { setEvents } as unknown as AppContext['panels'][string];
+    (ctx.map as unknown as { setUcdpEvents: typeof setUcdpEvents }).setUcdpEvents = setUcdpEvents;
+
+    // 1. Run A starts with layer off; both unrest and UCDP projection stay pending.
+    ctx.mapLayers.ucdpEvents = false;
+    const runA = loader.loadIntelligenceSignals();
+    await vi.waitFor(() => {
+      expect(mocks.ensureHydrated).toHaveBeenCalledWith('ucdpEvents');
+      expect(mocks.fetchConflictEvents).toHaveBeenCalledTimes(1);
+      expect(mocks.fetchProtestEvents).toHaveBeenCalledTimes(1);
+    });
+
+    // 2. Run B enables UCDP; its unrest fails, its full-feed UCDP succeeds.
+    ctx.mapLayers.ucdpEvents = true;
+    await loader.loadIntelligenceSignals();
+    expect(setEvents).toHaveBeenCalledExactlyOnceWith(full, undefined);
+    expect(setExposures).toHaveBeenCalledTimes(1);
+    expect(setExposures.mock.calls[0]?.[0].map((e: { eventId: string }) => e.eventId)).toEqual(['taiz']);
+
+    recordError.mockClear();
+    recordUpdate.mockClear();
+
+    // 3. Run A's unrest recovers while its UCDP projection is superseded.
+    resolveRunAProtests({ ...protestData, events: [unrestPoint] });
+    resolveRunAProjection({ events: projected });
+    await runA;
+
+    // Panel still keeps B's full-feed UCDP, and exposure now includes A's recovered
+    // unrest alongside B's live UCDP snapshot (not marked cached, no worldpop error).
+    expect(setEvents).toHaveBeenCalledTimes(1);
+    expect(setUcdpEvents).toHaveBeenCalledTimes(1);
+    expect(setExposures).toHaveBeenCalledTimes(2);
+    const [exposures, hasCachedUcdp, , meta] = setExposures.mock.calls[1] ?? [];
+    expect(exposures.map((e: { eventId: string }) => e.eventId)).toEqual(expect.arrayContaining(['aden', 'taiz']));
+    expect(hasCachedUcdp).toBe(false);
+    expect(meta).toEqual(expect.objectContaining({ ucdpIsProjection: false }));
+    expect(recordError.mock.calls.filter(([source]) => source === 'worldpop')).toEqual([]);
+    expect(recordUpdate.mock.calls.filter(([source]) => source === 'worldpop')).toEqual([['worldpop', 2]]);
+  });
+
+  it('keeps unrest coverage when the projection predates UCDP coverage', async () => {
+    const point = {
+      id: 'eligible', locationName: 'Taiz', country: 'Yemen', latitude: 13.58, longitude: 44.02,
+      type_of_violence: 'state-based', hasPreciseLocation: true, eventCount: 2,
+    };
+    mocks.fetchProtestEvents.mockResolvedValue({ ...protestData, events: [
+      { ...protestEvent, id: 'aden', city: 'Aden', country: 'Yemen', lat: 12.8, lon: 45, hasPreciseLocation: true },
+    ] });
+    mocks.fetchUcdpEvents.mockResolvedValueOnce({
+      success: true, data: [point], fromCache: false, exposure: { source: 'projection', events: [point] },
+    });
+    const { loader, ctx } = await makeLoader();
+    const setExposures = vi.fn();
+    ctx.panels['population-exposure'] = { setExposures } as unknown as AppContext['panels'][string];
+
+    await loader.loadIntelligenceSignals();
+
+    expect(setExposures).toHaveBeenCalledExactlyOnceWith(
+      expect.arrayContaining([expect.objectContaining({ eventId: 'eligible', eventCount: 2 })]), false,
+      { totalEvents: 1, withoutPreciseLocation: 0, withoutEstimate: 0, atOtherPlaces: 0, ucdpPending: true },
+      expect.any(Object),
+    );
+  });
+
+  it('keeps legacy UCDP rows pending through the real adapter and excludes explicit imprecision', async () => {
+    const { fetchUcdpEvents } = await vi.importActual<typeof import('@/services/conflict')>('@/services/conflict');
+    const point = {
+      id: 'legacy', country: 'Yemen', locationName: 'Taiz', location: { latitude: 13.58, longitude: 44.02 },
+      dateStart: 0, dateEnd: 0, sideA: 'A', sideB: 'B', deathsBest: 0, deathsLow: 0, deathsHigh: 0,
+      violenceType: 'UCDP_VIOLENCE_TYPE_STATE_BASED', sourceOriginal: '',
+    };
+    const response = await fetchUcdpEvents({
+      events: [point, { ...point, id: 'broad', hasPreciseLocation: false }],
+    } as Parameters<typeof fetchUcdpEvents>[0]);
+    expect(response.data.map(e => e.hasPreciseLocation)).toEqual([undefined, false]);
+    mocks.fetchUcdpEvents.mockResolvedValueOnce(response);
+    mocks.fetchProtestEvents.mockResolvedValue({ ...protestData, events: [] });
+    const { loader, ctx } = await makeLoader();
+    const setExposures = vi.fn();
+    ctx.panels['population-exposure'] = { setExposures } as unknown as AppContext['panels'][string];
+    await loader.loadIntelligenceSignals();
+    expect(setExposures).toHaveBeenCalledExactlyOnceWith(
+      [expect.objectContaining({ eventId: 'legacy', locationPending: true })], false,
+      { totalEvents: 0, withoutPreciseLocation: 0, withoutEstimate: 0, atOtherPlaces: 0, ucdpPending: true }, expect.any(Object),
+    );
+  });
+
+  it('counts UCDP coverage alone when the unrest feed is unavailable', async () => {
+    const point = {
+      id: 'eligible', locationName: 'Taiz', country: 'Yemen', latitude: 13.58, longitude: 44.02,
+      type_of_violence: 'state-based', hasPreciseLocation: true, eventCount: 2,
+    };
+    const coverage = { totalEvents: 9, withoutPreciseLocation: 4, withoutEstimate: 3, atOtherPlaces: 0 };
+    mocks.fetchUcdpEvents.mockResolvedValueOnce({
+      success: true, data: [point], fromCache: false, exposure: { source: 'projection', events: [point], coverage },
+    });
+    const { loader, ctx } = await makeLoader();
+    const setExposures = vi.fn();
+    ctx.panels['population-exposure'] = { setExposures } as unknown as AppContext['panels'][string];
+
+    await loader.loadIntelligenceSignals();
+
+    expect(ctx.intelligenceCache.protests).toBeUndefined();
+    expect(setExposures).toHaveBeenCalledExactlyOnceWith(
+      [expect.objectContaining({ eventId: 'eligible' })], false, coverage, expect.any(Object),
+    );
+  });
+
+  it.each(['unrest', 'ucdp', 'neither'] as const)(
+    'distinguishes a cold source failure from a successful empty exposure result: %s',
+    async (failedSource) => {
+      if (failedSource !== 'unrest') {
+        mocks.fetchProtestEvents.mockResolvedValue({ ...protestData, events: [] });
+      }
+      const data = failedSource === 'ucdp' ? [] : [{
+        id: 'imprecise-row', country: 'Yemen', latitude: 13.58, longitude: 44.02, hasPreciseLocation: false,
+        side_a: 'Side A', side_b: 'Side B', type_of_violence: 'state-based',
+      }];
+      mocks.fetchUcdpEvents.mockResolvedValue({
+        success: failedSource !== 'ucdp', data, exposure: { source: 'full-feed', events: data },
+      });
+      const { loader, ctx } = await makeLoader();
+      const setExposures = vi.fn();
+      const showError = vi.fn();
+      ctx.panels['population-exposure'] = { setExposures, showError } as unknown as AppContext['panels'][string];
+
+      await loader.loadIntelligenceSignals();
+
+      if (failedSource === 'neither') {
+        expect(showError).not.toHaveBeenCalled();
+        expect(setExposures).toHaveBeenCalledExactlyOnceWith([], false, expect.objectContaining({ withoutPreciseLocation: 1 }), expect.any(Object));
+      } else {
+        expect(showError).toHaveBeenCalledOnce();
+        expect(setExposures).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it('invokes refreshOpenCountryTimeline after loadMilitary assigns tracks', async () => {
     mocks.fetchMilitaryFlights.mockResolvedValueOnce({ flights: [flight], clusters: [],dataState:{mode:'cached',timestamp:1000,offline:false} });

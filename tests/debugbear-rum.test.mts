@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { guardProBuiltOutput, shouldSkipProBuiltOutput } from './_lib/pro-built-output.mjs';
 
 import {
+  afterDebugBearRequestWindow,
+  debugBearRequestWindowEndMs,
   DEBUGBEAR_RUM_SAMPLE_RATE,
   DEBUGBEAR_RUM_SCRIPT_INTEGRITY,
   DEBUGBEAR_RUM_SCRIPT_SRC,
@@ -13,6 +15,7 @@ import {
   initDebugBearRum,
   isDebugBearRumScriptFrame,
   reportBootstrapTransferRum,
+  reportFirstDataRum,
   resetDebugBearRumForTesting,
   shouldEnableDebugBearRum,
 } from '../src/bootstrap/debugbear-rum.ts';
@@ -269,6 +272,22 @@ describe('DebugBear RUM loader', () => {
     }
   });
 
+  it('queues the first-data north star in metric4 with its source in tag5', () => {
+    const h = installDebugBearHarness('www.worldmonitor.app');
+    try {
+      reportFirstDataRum(1200, 'shell-brief');
+      assert.equal(h.win.dbbRum, undefined, 'an unsampled page queues nothing');
+      initDebugBearRum();
+      reportFirstDataRum(1840, 'insights');
+      assert.deepEqual(h.win.dbbRum?.slice(2), [
+        ['metric4', 1840],
+        ['tag5', 'insights'],
+      ]);
+    } finally {
+      h.restore();
+    }
+  });
+
   it('tags each sampled session with the device tier in tag4', () => {
     const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
     const h = installDebugBearHarness('www.worldmonitor.app');
@@ -300,6 +319,31 @@ describe('DebugBear RUM loader', () => {
     }
   });
 
+  // Email link scanners render campaign links in automated Chrome and click
+  // every price and toggle; their 1920x1080 software-rendered views raised
+  // 2026-12-07 RUM alerts on /, /pro and /dashboard that no user saw.
+  for (const [label, init] of [
+    ['dashboard', initDebugBearRum],
+    ['/pro', initMarketingDebugBearRum],
+  ] as const) {
+    it(`${label}: skips browsers driven by automation (navigator.webdriver)`, () => {
+      const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { webdriver: true } });
+      const h = installDebugBearHarness('www.worldmonitor.app');
+      try {
+        init();
+
+        assert.equal(h.appendedScripts.length, 0);
+        assert.equal(h.win.dbbRum, undefined);
+        assert.equal(h.listeners.size, 0);
+      } finally {
+        h.restore();
+        if (savedNavigator) Object.defineProperty(globalThis, 'navigator', savedNavigator);
+        else delete (globalThis as Record<string, unknown>).navigator;
+      }
+    });
+  }
+
   it('does not append a duplicate script when one already exists', () => {
     const existing = { async: true, src: DEBUGBEAR_RUM_SCRIPT_SRC };
     const h = installDebugBearHarness('worldmonitor.app', existing);
@@ -323,6 +367,37 @@ describe('DebugBear RUM loader', () => {
       assert.equal(h.appendedScripts.length, 0);
       assert.equal(h.win.dbbRum, undefined);
       assert.equal(h.listeners.size, 0);
+    } finally {
+      h.restore();
+    }
+  });
+});
+
+describe('DebugBear RUM request window', () => {
+  it('ends after the pinned collector stops summarising page requests', () => {
+    assert.equal(DEBUGBEAR_RUM_SCRIPT_SRC, 'https://cdn.debugbear.com/rum-1.1.2.js', 're-derive the request window from the new collector');
+    assert.equal(debugBearRequestWindowEndMs(400), 11_000);
+    assert.equal(debugBearRequestWindowEndMs(9_000), 13_000);
+  });
+
+  it('lets point-bearing requests start at once when the collector is not loaded', async () => {
+    let settled = false;
+    await afterDebugBearRequestWindow(new AbortController().signal).then(() => { settled = true; });
+    assert.equal(settled, true);
+  });
+
+  it('holds point-bearing requests while a sampled collector would still report them, until aborted', async () => {
+    const h = installDebugBearHarness('worldmonitor.app', null, () => 0);
+    try {
+      initDebugBearRum();
+      const controller = new AbortController();
+      let outcome = 'pending';
+      const waiting = afterDebugBearRequestWindow(controller.signal).then(() => { outcome = 'resolved'; }, (error: unknown) => { outcome = (error as Error).name; });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(outcome, 'pending');
+      controller.abort();
+      await waiting;
+      assert.equal(outcome, 'AbortError');
     } finally {
       h.restore();
     }
